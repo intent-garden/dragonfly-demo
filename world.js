@@ -34,9 +34,13 @@ export function environment() {
 }
 
 export function worldAt(time, options = {}) {
-  const { scenario='flight', depth=10, background=true, target=true, distractor=false, occluder=false }=options;
+  const { scenario='flight', depth=10, background=true, target=true, distractor=false, occluder=false, targetMotion='smooth' }=options;
   const moving=scenario!=='turn';
   const point=moving ? [3.2*Math.sin(time*.65),.7+1.1*Math.sin(time*.43),depth+1.4*Math.cos(time*.37)] : [0,.7,depth+1.4];
+  if(moving&&targetMotion==='straight')point.splice(0,3,-2+.8*time,.7,depth+1.4);
+  if(moving&&targetMotion==='maneuver') {
+    point[0]+=.65*Math.sin(2.1*time);point[1]+=.4*Math.sin(1.7*time);point[2]+=.5*Math.sin(1.3*time);
+  }
   const objects=background ? environment() : [];
   if (target) objects.push({ kind:'sphere',role:'target',center:point,radius:.66,darkness:15,color:'#d57843' });
   if (distractor) objects.push({ kind:'sphere',role:'distractor',

@@ -1,7 +1,7 @@
 // Software attention and kinematic controller. Inputs: calibrated eyes,
 // Level16 samples, Decima contrast events, and self-integrated motor odometry.
 // No scene objects, target coordinates, object IDs, or collision oracle here.
-import {add,sub,mul,dot,length,unit,toWorld,toHead,triangulate} from './model.js';
+import {add,sub,mul,dot,length,unit,cross,toWorld,toHead,triangulate} from './model.js';
 
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const angle=(a,b)=>Math.acos(clamp(dot(unit(a),unit(b)),-1,1));
@@ -18,7 +18,7 @@ export function huntComponents(eye,nerve,samples) {
       const {x,y}=eye.facets[ids[k]];
       for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++) {
         const xx=x+dx,yy=y+dy,id=yy*eye.columns+xx;
-        if(xx<0||xx>=eye.columns||yy<0||yy>=eye.rows||visited.has(id)||samples[id]<threshold)continue;
+        if(xx<0||xx>=eye.columns||yy<0||yy>=eye.rows||visited.has(id)||samples[id]<threshold||samples[id]>samples[seed]+1)continue;
         visited.add(id);ids.push(id);
       }
     }
@@ -26,6 +26,7 @@ export function huntComponents(eye,nerve,samples) {
     let bearing=[0,0,0],mass=0;
     for(const id of ids){bearing=add(bearing,mul(eye.facets[id].direction,samples[id]));mass+=samples[id]}
     if(mass)groups.push({origin:eye.origin,bearing:unit(bearing),count:ids.length,mass,ids,intensity:mass/ids.length,
+      angularRadius:Math.max(...ids.map(id=>angle(bearing,eye.facets[id].direction)))+eye.acceptance,
       angularCell:Math.max(220/eye.columns,140/eye.rows)*Math.PI/180});
   }
   return groups.sort((a,b)=>b.mass-a.mass).slice(0,24);
@@ -53,6 +54,7 @@ export class Hunter {
     this.speed=speed;this.pose={position:[0,0,0],yaw:0,pitch:0,roll:0};
     this.velocity=[0,0,0];this.track=null;this.pending=[];this.state='search';
     this.lastTime=null;this.observation=null;this.command={velocity:[0,0,0]};
+    this.hazards=[];this.avoid=null;this.safety='clear';this.cautionUntil=0;
   }
   observe({eyes,nerves,samples,time}) {
     const groups=eyes.map((e,i)=>huntComponents(e,nerves[i],samples[i]));
@@ -110,17 +112,74 @@ export class Hunter {
         this.observation=candidate;this.state='tracking';
       }
     }
+    // Separate obstacle perception from target attention. Geometry comes only
+    // from binocular image components, never scene objects or collision truth.
+    const hazards=[];
+    for(const pair of pairs) {
+      if(pair.left===this.observation?.left||pair.right===this.observation?.right)continue;
+      if(this.track&&Math.abs(pair.left.intensity-this.track.pair.left.intensity)<=1.1&&
+        angle(pair.point,toHead(this.track.point,this.pose))<pair.cell*2)continue;
+      if(Math.min(pair.left.count,pair.right.count)<3||pair.sizeMismatch>.8||pair.angularResidual>pair.cell*.7)continue;
+      const extent=Math.max(pair.left.angularRadius,pair.right.angularRadius);
+      if(extent>.65)continue; // broad connected ground/wall patterns aren't spheres
+      const point=toWorld(pair.point,this.pose),range=length(pair.point);
+      if(range>15)continue;
+      const radius=Math.max(length(sub(pair.point,pair.left.origin))*Math.sin(pair.left.angularRadius),
+                            length(sub(pair.point,pair.right.origin))*Math.sin(pair.right.angularRadius));
+      const old=this.hazards.filter(h=>Math.abs(h.intensity-pair.left.intensity)<1.1&&
+        length(sub(h.point,point))<Math.max(.8,radius*.8)).sort((a,b)=>length(sub(a.point,point))-length(sub(b.point,point)))[0];
+      hazards.push({point:old?add(mul(old.point,.7),mul(point,.3)):point,
+        radius:old?Math.max(old.radius*.98,radius):radius,intensity:pair.left.intensity,
+        seen:old?old.seen+1:1,lastSeen:time,pose:this.pose,
+        silhouettes:[pair.left,pair.right].map((g,i)=>({origin:g.origin,aperture:eyes[i].acceptance,
+          bearings:g.ids.map(id=>eyes[i].facets[id].direction)}))});
+    }
+    this.hazards=[...hazards,...this.hazards.filter(h=>time-h.lastSeen<.6&&
+      !hazards.some(n=>length(sub(n.point,h.point))<Math.max(.8,n.radius*.8)))].filter(h=>
+      !this.track||Math.abs(h.intensity-this.track.pair.left.intensity)>1.1||
+      angle(sub(h.point,this.pose.position),sub(this.track.point,this.pose.position))>this.track.pair.cell*3);
     const estimate=this.track?{...this.track.pair,point:toHead(this.track.point,this.pose),
       predicted:this.state==='predicting',age:time-this.track.lastSeen}:null;
     return {groups,estimate,state:this.state};
   }
   advance(dt) {
     let desired=[0,0,0];
+    if(!this.track){this.avoid=null;this.safety='clear'}
     if(this.track) {
       const range=length(sub(this.track.point,this.pose.position));
-      const lead=Math.min(.5,range/Math.max(this.speed,1)*.25);
+      const cruise=Math.min(this.speed,this.lastTime<this.cautionUntil?4:this.speed);
+      const lead=Math.min(.5,range/Math.max(cruise,1)*.25);
       const aim=add(this.track.point,mul(this.track.velocity,lead));
-      desired=mul(unit(sub(aim,this.pose.position)),this.speed*(this.state==='predicting'?.6:1));
+      let destination=aim;
+      const forward=unit(sub(aim,this.pose.position));
+      const obstacles=this.hazards.filter(h=>h.seen>=2);
+      const blocking=obstacles.filter(h=>{
+        const offset=sub(h.point,this.pose.position),along=dot(offset,forward);
+        if(along<=0||along>=range)return false;
+        const crossing=toHead(add(this.pose.position,mul(forward,along)),h.pose);
+        // Test the actual image silhouette in BOTH eyes. Treating every ground
+        // checker patch as a sphere creates fictitious obstacles above the floor.
+        return h.silhouettes.every(s=>{
+          const ray=sub(crossing,s.origin),margin=s.aperture+Math.atan2(.44+.35,length(ray));
+          return Math.min(...s.bearings.map(b=>angle(b,ray)))<margin;
+        });
+      }).sort((a,b)=>length(sub(a.point,this.pose.position))-length(sub(b.point,this.pose.position)));
+      if(this.avoid&&(length(sub(this.avoid.waypoint,this.pose.position))<.6||
+        dot(sub(this.pose.position,this.avoid.center),this.avoid.forward)>.4))this.avoid=null;
+      if(!this.avoid&&blocking.length) {
+        const obstacle=blocking[0],right=unit(cross([0,1,0],forward)),up=unit(cross(forward,right));
+        const candidates=[right,mul(right,-1),up,mul(up,-1)].map(side=>{
+          const waypoint=add(obstacle.point,mul(side,obstacle.radius+.44+.9));
+          const cost=length(sub(waypoint,this.pose.position))+length(sub(aim,waypoint));
+          return {waypoint,cost};
+        }).sort((a,b)=>a.cost-b.cost);
+        this.avoid={waypoint:candidates[0].waypoint,center:obstacle.point,forward};
+      }
+      if(this.avoid){destination=this.avoid.waypoint;this.cautionUntil=this.lastTime+2}
+      this.safety=this.avoid?'avoiding':'clear';
+      // A sharp detour requires a smaller turn radius than fast pursuit.
+      const approachSpeed=Math.min(this.speed,Math.max(2.5,range*1.5),this.lastTime<this.cautionUntil?4:this.speed);
+      desired=mul(unit(sub(destination,this.pose.position)),approachSpeed*(this.state==='predicting'?.6:1));
     }
     const dv=sub(desired,this.velocity),maxChange=8*dt;
     this.velocity=add(this.velocity,mul(dv,Math.min(1,maxChange/Math.max(length(dv),1e-9))));
@@ -132,7 +191,7 @@ export class Hunter {
       const targetPitch=-Math.atan2(this.velocity[1],Math.hypot(this.velocity[0],this.velocity[2]));
       pitch+=clamp(targetPitch-pitch,-2*dt,2*dt);
     }
-    this.command={velocity:desired.slice()};
+    this.command={velocity:desired.slice(),safety:this.safety,waypoint:this.avoid?.waypoint??null};
     this.pose={position:add(this.pose.position,mul(this.velocity,dt)),yaw,pitch,roll:0};
     return this.pose;
   }

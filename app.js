@@ -13,12 +13,13 @@ let records = [], hits = 0, hypotheses = 0, outside = 0, previewWorld;
 let hunter=null,outcome=null,pendingContact=null;
 let frameHunt=true;
 const tileCache = new WeakMap();
+let cameraView=null,cameraStamp=performance.now();
 let azimuth = -1.0, elevation = .46, distance = 22, drag = null, viewCenter = [0,0,6], followHead = false;
 const session = crypto.randomUUID();
 const enabled = side => $(side === 0 ? 'left-enabled' : 'right-enabled').checked;
 function options() {
   return { scenario:$('scenario').value, speed:+$('speed').value, huntSpeed:+$('hunt-speed').value, turn:+$('turn').value,
-    depth:+$('depth').value, background:$('background').checked, target:$('target').checked,
+    targetMotion:$('target-motion').value, depth:+$('depth').value, background:$('background').checked, target:$('target').checked,
     distractor:$('distractor').checked, occluder:$('occluder').checked };
 }
 function geometry() {
@@ -28,7 +29,7 @@ function geometry() {
 }
 function pauseCaption() { $('pause').textContent = finished ? (hunter?'Ещё одна охота':'Повторить опыт') : paused ? 'Продолжить опыт' : 'Пауза опыта'; }
 function rebuild() {
-  revision++; time=0; finished=false; records=[]; hits=0; hypotheses=0; outside=0;
+  cameraView=null;revision++; time=0; finished=false; records=[]; hits=0; hypotheses=0; outside=0;
   const g = geometry();
   eyes = [-1,1].map(side => makeEye(side,g.columns,g.rows,g.baseline,g.yaw));
   latest = null; estimate = null; previewWorld=worldAt(0,options());
@@ -55,7 +56,7 @@ function rebuild() {
   $('turn-value').textContent=`${$('turn').value}°`;
   pauseCaption(); updateStatus();
 }
-for (const id of ['scenario','speed','hunt-speed','turn','density','baseline','yaw','depth','left-enabled','right-enabled','occluder','distractor','background','target'])
+for (const id of ['scenario','target-motion','speed','hunt-speed','turn','density','baseline','yaw','depth','left-enabled','right-enabled','occluder','distractor','background','target'])
   $(id).addEventListener('input',rebuild);
 $('oracle').addEventListener('input',updateStatus);
 $('pause').onclick=()=>{if(finished){rebuild();paused=false}else paused=!paused;pauseCaption()};
@@ -121,7 +122,7 @@ async function acquire() {
         const nextTime=Math.min(DURATION,Math.round((captureTime+STEP)*1000)/1000);
         if(hunter) {
           const before=hunter.pose.position;
-          hunter.advance(nextTime-captureTime);
+          hunter.advance(STEP);
           const nextWorld=worldAt(nextTime,options());
           const contact=huntContact(before,hunter.pose.position,world,nextWorld);
           if(contact)pendingContact={...contact,time_s:captureTime+contact.fraction*(nextTime-captureTime)};
@@ -145,8 +146,8 @@ function updateStatus() {
   $('hunt-banner').className=outcome?.kind==='hit'?'hunt-banner success':'hunt-banner';
   $('hunt-banner').textContent=outcome?.kind==='hit'?`ПЕРЕХВАТ! Контакт с целью · ${outcome.time_s.toFixed(2)} s`:
     outcome?.kind==='collision'?'ПРЕПЯТСТВИЕ · полёт остановлен':outcome?.kind==='timeout'?'Опыт завершён без контакта':
-    `${huntState[latest?.visionState]??'Поиск движения'} · ${hunter?length(hunter.velocity).toFixed(1):'0'} ед./s`;
-  $('control-mode').textContent=hunter?'Курс по зрению · программный дирижёр':'Заданный маршрут · контрольный опыт';
+    `${hunter?.safety==='avoiding'?'ОБХОД ПРЕПЯТСТВИЯ · ':''}${huntState[latest?.visionState]??'Поиск движения'} · ${hunter?length(hunter.velocity).toFixed(1):'0'} ед./s`;
+  $('control-mode').textContent=hunter?(hunter.safety==='avoiding'?'Обход препятствия по двум глазам':'Курс по зрению · программный дирижёр'):'Заданный маршрут · контрольный опыт';
   $('position').textContent=estimate?estimate.point.map(x=>x.toFixed(1)).join(' / '):'--';
   $('residual').textContent=estimate?estimate.residual.toFixed(2):'--';
   $('angle').textContent=estimate?`${(estimate.convergence*180/Math.PI).toFixed(1)}°`:'--';
@@ -211,7 +212,15 @@ function drawScene() {
   }
   let offset=[cameraDistance*Math.cos(elevation)*Math.sin(azimuth),cameraDistance*Math.sin(elevation),cameraDistance*Math.cos(elevation)*Math.cos(azimuth)];
   if(followHead||(hunter&&frameHunt))offset=rotate(offset,pose);
-  const camera=add(center,offset), forward=unit(sub(center,camera));
+  const cameraDesired=add(center,offset),now=performance.now();
+  const blend=1-Math.exp(-Math.min(.1,(now-cameraStamp)/1000)/.18);cameraStamp=now;
+  // Display only: smooth discrete pose/disparity updates without changing optics.
+  if(hunter&&frameHunt&&!drag) {
+    cameraView=cameraView?{camera:add(mul(cameraView.camera,1-blend),mul(cameraDesired,blend)),
+      center:add(mul(cameraView.center,1-blend),mul(center,blend))}:{camera:cameraDesired,center};
+  } else cameraView=null;
+  const camera=cameraView?.camera??cameraDesired;center=cameraView?.center??center;
+  const forward=unit(sub(center,camera));
   const right=unit(cross(forward,[0,1,0])), up=cross(right,forward), focal=Math.min(w,h)*1.3;
   function project(p) {
     const rel=sub(p,camera),z=dot(rel,forward);
@@ -298,6 +307,10 @@ function drawScene() {
   }
   const cp=project(cortex);if(cp){ctx.strokeStyle='#b6ed76';ctx.lineWidth=1.5;ctx.strokeRect(cp.x-6,cp.y-6,12,12)}
   label(toWorld([0,-.7,-1.7],pose),'CONDUCTOR','#b6ed76');
+  if(hunter?.avoid) {
+    line(pose.position,hunter.avoid.waypoint,'#ffd484',2,[4,5]);
+    label(hunter.avoid.waypoint,'ОБХОД','#ffd484');
+  }
   if(estimate) {
     const point=toWorld(estimate.point,pose);
     for(let i=0;i<2;i++)line(opticalEyes[i].origin,point,colors[i],1.5);
