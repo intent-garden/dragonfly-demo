@@ -2,7 +2,7 @@ import { API_BASE } from './config.js';
 import { add, sub, mul, dot, cross, unit, length, makeEye, sampleEye, candidates, fuse,
   poseEye, toWorld, toHead, rotate, surfaceDarkness } from './model.js';
 import { STEP, DURATION, ERROR_TOLERANCE, SCENARIOS, worldAt, planeTiles,
-  changedFacets, evaluateHypothesis, ingressPacket, huntContact } from './world.js';
+  changedFacets, evaluateHypothesis, evaluateHuntHypothesis, huntTargetId, ingressPacket, huntContact } from './world.js';
 import {Hunter} from './hunter.js';
 
 const $ = id => document.getElementById(id);
@@ -107,7 +107,8 @@ async function acquire() {
       const groups=vision?vision.groups:nerves.map((nerve,i)=>candidates(captureEyes[i],nerve,samples[i]));
       estimate=vision?vision.estimate:fuse(groups[0],groups[1],estimate);
       const targetHead=world.targetWorld ? toHead(world.targetWorld,world.pose) : null;
-      const evaluation=evaluateHypothesis(estimate?.point ?? null,targetHead);
+      const evaluation=hunter?evaluateHuntHypothesis(estimate?.point??null,world):
+        evaluateHypothesis(estimate?.point??null,targetHead);
       const changes=samples.map((s,i)=>changedFacets(latest?.samples[i],s));
       latest={world,samples,nerves,groups,result,eyes:opticalEyes,time:captureTime,evaluation,changes,visionState:vision?.state};
       records.push({time_s:captureTime,ingress:packet,nerves:result,
@@ -144,7 +145,7 @@ function updateStatus() {
     hunter?(huntState[latest.visionState]??'Поиск'):estimate?'Стереогипотеза':'Нет стереопары';
   $('hunt-banner').hidden=!hunter;
   $('hunt-banner').className=outcome?.kind==='hit'?'hunt-banner success':'hunt-banner';
-  $('hunt-banner').textContent=outcome?.kind==='hit'?`ПЕРЕХВАТ! Контакт с целью · ${outcome.time_s.toFixed(2)} s`:
+  $('hunt-banner').textContent=outcome?.kind==='hit'?`ПЕРЕХВАТ! Цель №${outcome.targetId==='target-2'?2:1} поражена · ${outcome.time_s.toFixed(2)} s`:
     outcome?.kind==='collision'?'ПРЕПЯТСТВИЕ · полёт остановлен':outcome?.kind==='timeout'?'Опыт завершён без контакта':
     `${hunter?.safety==='avoiding'?'ОБХОД ПРЕПЯТСТВИЯ · ':''}${huntState[latest?.visionState]??'Поиск движения'} · ${hunter?length(hunter.velocity).toFixed(1):'0'} ед./s`;
   $('control-mode').textContent=hunter?(hunter.safety==='avoiding'?'Обход препятствия по двум глазам':'Курс по зрению · программный дирижёр'):'Заданный маршрут · контрольный опыт';
@@ -288,10 +289,10 @@ function drawScene() {
       line(a.pose.position,b.pose.position,'#b6ed7680',1.5,[3,4]);
       if(a.target_world&&b.target_world)line(a.target_world,b.target_world,'#b6ed7650',1,[3,5]);
     }
-    if(world.targetWorld) {
-      const p=project(world.targetWorld);
+    for(const object of world.objects.filter(huntTargetId)) {
+      const p=project(object.center);
       if(p){ctx.beginPath();ctx.arc(p.x,p.y,Math.max(8,focal*.7/p.z),0,Math.PI*2);ctx.strokeStyle='#c9df9f';ctx.lineWidth=1;ctx.stroke()}
-      if(outcome?.kind!=='hit')label(world.targetWorld,'ЦЕЛЬ / эталон','#c9df9f');
+      if(outcome?.kind!=='hit')label(object.center,`ЦЕЛЬ №${huntTargetId(object)==='target-2'?2:1} / эталон`,'#c9df9f');
     }
     line(pose.position,toWorld([0,0,2],pose),'#b6ed76',2);
   }
@@ -321,7 +322,7 @@ function drawScene() {
     const p=project(outcome.point);
     if(p){ctx.strokeStyle='#e3f09d';ctx.lineWidth=3;ctx.beginPath();ctx.arc(p.x,p.y,25+4*Math.sin(performance.now()*.008),0,Math.PI*2);ctx.stroke();
       for(let k=0;k<8;k++){const a=k*Math.PI/4;ctx.beginPath();ctx.moveTo(p.x+32*Math.cos(a),p.y+32*Math.sin(a));ctx.lineTo(p.x+44*Math.cos(a),p.y+44*Math.sin(a));ctx.stroke()}}
-    label(outcome.point,'КОНТАКТ С ЦЕЛЬЮ','#e3f09d');
+    label(outcome.point,`КОНТАКТ С ЦЕЛЬЮ №${outcome.targetId==='target-2'?2:1}`,'#e3f09d');
   }
 }
 

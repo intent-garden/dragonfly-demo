@@ -1,5 +1,5 @@
 // World/optics/evaluation only. Never pass pose or target truth to the nerve or fuse().
-import { add, sub, mul, length } from './model.js';
+import { add, sub, mul, length, toHead } from './model.js';
 
 export const STEP = .1;
 export const DURATION = 20;
@@ -42,12 +42,19 @@ export function worldAt(time, options = {}) {
     point[0]+=.65*Math.sin(2.1*time);point[1]+=.4*Math.sin(1.7*time);point[2]+=.5*Math.sin(1.3*time);
   }
   const objects=background ? environment() : [];
-  if (target) objects.push({ kind:'sphere',role:'target',center:point,radius:.66,darkness:15,color:'#d57843' });
-  if (distractor) objects.push({ kind:'sphere',role:'distractor',
+  if (target) objects.push({ kind:'sphere',role:'target',id:'target-1',center:point,radius:.66,darkness:15,color:'#d57843' });
+  if (distractor) objects.push({ kind:'sphere',role:'distractor',id:'target-2',
     center:moving ? [3*Math.sin(time*.7+2),1.1*Math.cos(time*.55),depth+2.5] : [3,1,depth+2.5],
-    radius:.66,darkness:15,color:'#314039' });
+    radius:.66,darkness:15,color:'#6596bc' });
   if (occluder) objects.push({ kind:'sphere',role:'occluder',center:[.3,.2,6],radius:1.15,darkness:5,color:'#738779' });
   return { pose:poseAt(time,options), objects, targetWorld:target ? point : null };
+}
+
+// Eligibility/identity is evaluation metadata, never input to Hunter.observe().
+// Keep the legacy distractor role for saved/control experiments, while the
+// UI's "second target" is valid prey in hunt mode.
+export function huntTargetId(object) {
+  return object.role==='target'?'target-1':object.role==='distractor'?'target-2':null;
 }
 
 // Physics/evaluation only: this oracle never enters Hunter.observe().
@@ -70,7 +77,10 @@ export function huntContact(observer0,observer1,world0,world1) {
   world0.objects.forEach((object,i)=>{
     if(object.kind==='plane')return;
     const contact=sweptContact(observer0,observer1,object.center,world1.objects[i].center,.44+object.radius);
-    if(contact)contacts.push({...contact,kind:object.role==='target'?'hit':'collision',role:object.role});
+    if(contact) {
+      const targetId=huntTargetId(object);
+      contacts.push({...contact,kind:targetId?'hit':'collision',role:object.role,...(targetId?{targetId}:{})});
+    }
   });
   return contacts.sort((a,b)=>a.fraction-b.fraction)[0]??null;
 }
@@ -94,6 +104,18 @@ export function evaluateHypothesis(estimateHead, targetHead) {
   const error=estimateHead && targetHead ? length(sub(estimateHead,targetHead)) : null;
   return { error, hit:error!==null && error<=ERROR_TOLERANCE,
     falseHypothesis:!!estimateHead && (error===null || error>ERROR_TOLERANCE) };
+}
+
+// Score the nearest eligible prey; primary-only control experiments keep
+// using evaluateHypothesis(). All association here belongs to the oracle.
+export function evaluateHuntHypothesis(estimateHead, world) {
+  const targets=world.objects.filter(huntTargetId).map(object=>({object,
+    head:toHead(object.center,world.pose)}));
+  if(estimateHead)targets.sort((a,b)=>length(sub(estimateHead,a.head))-length(sub(estimateHead,b.head)));
+  const target=targets[0];
+  return {...evaluateHypothesis(estimateHead,target?.head??null),
+    evaluation_target_id:target?huntTargetId(target.object):null,
+    evaluation_target_world:target?.object.center??null,evaluation_target_head:target?.head??null};
 }
 
 // Explicit serialization boundary: never spread a world/capture object here.
